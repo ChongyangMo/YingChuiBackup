@@ -1490,6 +1490,7 @@ namespace AntoCopy
             AppLogger.Log("用户从托盘菜单退出程序。");
             IsExiting = true;
             CountdownService.Stop(writeLog: false);
+            WifiScreenOff.Stop();
             TrayIcon.Visible = false;
             TrayIcon.Dispose();
             _mainWindow?.Close();

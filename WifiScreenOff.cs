@@ -8,7 +8,7 @@ namespace AntoCopy
     /// 息屏但不睡眠：
     /// 1. WiFi 从已连接变为断开（例如手机热点随人离开）且键鼠空闲一段时间后自动关闭显示器，WiFi 恢复前阻止系统自动睡眠；
     /// 2. 手动“立即息屏”，有人操作键鼠前阻止系统自动睡眠。
-    /// 只关屏不锁屏，动鼠标/键盘即可点亮。
+    /// 只关屏不锁屏，按键、点击、滚动或明显移动鼠标即可点亮。
     /// </summary>
     internal static class WifiScreenOff
     {
@@ -29,12 +29,7 @@ namespace AntoCopy
 
         private static System.Windows.Forms.Timer? _timer;
 
-        /// <summary>
-        /// 只用来接收息屏消息的隐藏顶层窗口，由 DefWindowProc 处理 SC_MONITORPOWER。
-        /// 不能广播给所有窗口：每个窗口都会各自关一次屏，几百个窗口逐个处理要拖很久，
-        /// 期间动鼠标点亮后又被下一个窗口关掉，各程序的界面线程也会被拖住（曾把 explorer 拖到无响应）。
-        /// </summary>
-        private static System.Windows.Forms.NativeWindow? _powerWindow;
+        private static ScreenOffPowerWindow? _powerWindow;
 
         private static bool _enabled;
         private static bool _wasConnected;
@@ -104,11 +99,18 @@ namespace AntoCopy
         public static void Start()
         {
             _enabled = AppSettings.ScreenOffOnWifiLost;
-            _powerWindow = new System.Windows.Forms.NativeWindow();
-            _powerWindow.CreateHandle(new System.Windows.Forms.CreateParams());
+            _powerWindow = new ScreenOffPowerWindow();
+            _powerWindow.Woke += EndManualHold;
             _timer = new System.Windows.Forms.Timer { Interval = PollMilliseconds };
             _timer.Tick += (_, _) => Poll();
             _timer.Start();
+        }
+
+        public static void Stop()
+        {
+            _timer?.Dispose();
+            _powerWindow?.Dispose();
+            _powerWindow = null;
         }
 
         /// <summary>手动立即息屏，须在界面线程调用。</summary>
@@ -120,7 +122,21 @@ namespace AntoCopy
             _inputTickAtManualOff = GetLastInputTick();
             _manualHold = true;
             UpdateKeepAwake();
-            TurnOffDisplay();
+            if (_powerWindow?.TurnOff() != true)
+            {
+                _manualHold = false;
+                UpdateKeepAwake();
+            }
+        }
+
+        private static void EndManualHold()
+        {
+            if (!_manualHold)
+                return;
+
+            _manualHold = false;
+            UpdateKeepAwake();
+            AppLogger.Log("手动息屏已结束，撤销手动防睡眠。");
         }
 
         private static void Poll()
@@ -130,12 +146,9 @@ namespace AntoCopy
                 _graceUntilTick = now + ResumeGraceMilliseconds;
             _lastPollTick = now;
 
-            if (_manualHold && GetLastInputTick() != _inputTickAtManualOff)
-            {
-                _manualHold = false;
-                UpdateKeepAwake();
-                AppLogger.Log("检测到键鼠操作，手动息屏结束，撤销防睡眠。");
-            }
+            _powerWindow?.CheckOffConfirmation(now);
+            if (_manualHold && _powerWindow?.IsFiltering != true && GetLastInputTick() != _inputTickAtManualOff)
+                EndManualHold();
 
             if (!_enabled)
                 return;
@@ -151,6 +164,8 @@ namespace AntoCopy
                     _wifiHold = false;
                     _wifiOffPending = false;
                     DismissToast();
+                    if (!_manualHold)
+                        _powerWindow?.CancelWakeFilter();
                     UpdateKeepAwake();
                     AppLogger.Log("WiFi 已恢复连接，撤销防睡眠。");
                 }
@@ -219,7 +234,7 @@ namespace AntoCopy
 
             _wifiOffPending = false;
             AppLogger.Log("息屏倒计时结束，关闭显示器。");
-            TurnOffDisplay();
+            _powerWindow?.TurnOff();
         }
 
         private static void HandleToastCancelled()
@@ -240,6 +255,8 @@ namespace AntoCopy
             _wifiHold = false;
             _wifiOffPending = false;
             DismissToast();
+            if (!_manualHold)
+                _powerWindow?.CancelWakeFilter();
             UpdateKeepAwake();
             _wasConnected = false;
             _disconnectedPolls = 0;
@@ -256,14 +273,6 @@ namespace AntoCopy
             NativeMethods.SetThreadExecutionState(keep
                 ? NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED
                 : NativeMethods.ES_CONTINUOUS);
-        }
-
-        private static void TurnOffDisplay()
-        {
-            // 只投递给自己的隐藏窗口一次，由它的 DefWindowProc 关屏；不广播（原因见 _powerWindow）。
-            if (_powerWindow != null)
-                NativeMethods.PostMessage(_powerWindow.Handle, NativeMethods.WM_SYSCOMMAND,
-                    NativeMethods.SC_MONITORPOWER, NativeMethods.MONITOR_OFF);
         }
 
         private static uint GetLastInputTick()

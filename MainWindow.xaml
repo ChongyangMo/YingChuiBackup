@@ -29,7 +29,7 @@
                     <MenuItem x:Name="StopCountdownMenu" Header="停止倒计时" />
                     <Separator />
                     <MenuItem x:Name="ScreenOffNowMenu" Header="立即息屏"
-                              ToolTip="关闭显示器但系统不睡眠，动鼠标/键盘即可点亮" />
+                              ToolTip="按键、点击、滚动或明显移动鼠标可唤醒显示器" />
                 </MenuItem>
                 <MenuItem Header="设置(_S)">
                     <MenuItem x:Name="WifiScreenOffMenu" Header="WiFi 断开时自动息屏" IsCheckable="True"
