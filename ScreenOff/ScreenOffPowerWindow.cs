@@ -26,7 +26,7 @@ namespace AntoCopy
         private long _mouseY;
 
         public bool IsFiltering { get; private set; }
-        public event Action? Woke;
+        public event Action<string>? Woke;
 
         public ScreenOffPowerWindow()
         {
@@ -107,16 +107,24 @@ namespace AntoCopy
 
             if (input.Header.Type == NativeMethods.RIM_TYPEKEYBOARD)
             {
-                CompleteWake();
+                CompleteWake(input.IsKeyRelease ? "键盘按键松开" : "键盘按键按下");
                 return;
             }
 
             if (input.Header.Type != NativeMethods.RIM_TYPEMOUSE)
                 return;
 
-            if (input.MouseButtonFlags != 0 || (input.MouseFlags & NativeMethods.MOUSE_MOVE_ABSOLUTE) != 0)
+            if (input.MouseButtonFlags != 0)
             {
-                CompleteWake();
+                CompleteWake((input.MouseButtonFlags & (NativeMethods.RI_MOUSE_WHEEL | NativeMethods.RI_MOUSE_HWHEEL)) != 0
+                    ? "鼠标滚轮滚动"
+                    : "鼠标按键操作");
+                return;
+            }
+
+            if ((input.MouseFlags & NativeMethods.MOUSE_MOVE_ABSOLUTE) != 0)
+            {
+                CompleteWake("鼠标移动（绝对坐标）");
                 return;
             }
 
@@ -136,7 +144,7 @@ namespace AntoCopy
             // 用净位移，避免来回抖动累加成一次有效操作。
             if (Math.Abs(_mouseX) >= MouseMotionThreshold || Math.Abs(_mouseY) >= MouseMotionThreshold ||
                 _mouseX * _mouseX + _mouseY * _mouseY >= MouseMotionThreshold * MouseMotionThreshold)
-                CompleteWake();
+                CompleteWake("鼠标移动达到唤醒阈值");
         }
 
         private void HandleDisplayStatus(int? status)
@@ -164,10 +172,15 @@ namespace AntoCopy
                 _offRetries = 0;
 
             // 唤醒来源不明或短时间内已尝试两次时保留亮屏，避免持续亮灭。
-            if (_lastMouseMotion == 0 || now - _lastMouseMotion > WakeInputMatchMilliseconds ||
-                _offRetries >= MaxOffRetries)
+            if (_lastMouseMotion == 0 || now - _lastMouseMotion > WakeInputMatchMilliseconds)
             {
-                CompleteWake();
+                CompleteWake("Windows 报告屏幕恢复显示，未捕获对应的键鼠输入");
+                return;
+            }
+
+            if (_offRetries >= MaxOffRetries)
+            {
+                CompleteWake("鼠标轻微移动，短时间内已达到重新息屏次数上限");
                 return;
             }
 
@@ -177,7 +190,7 @@ namespace AntoCopy
             if (RequestOff())
                 AppLogger.Log("检测到鼠标轻微移动，显示器重新息屏。");
             else
-                Woke?.Invoke();
+                Woke?.Invoke("鼠标轻微移动后重新息屏失败");
         }
 
         private bool RequestOff()
@@ -194,14 +207,14 @@ namespace AntoCopy
             return false;
         }
 
-        private void CompleteWake()
+        private void CompleteWake(string reason)
         {
             // 有效输入恰好赶在关屏命令处理前，补一条亮屏命令以免吞掉本次唤醒。
             if (_offConfirmationDeadline != 0)
                 PostDisplayPower(NativeMethods.MONITOR_ON);
 
             CancelWakeFilter();
-            Woke?.Invoke();
+            Woke?.Invoke(reason);
         }
 
         private bool PostDisplayPower(IntPtr state) =>

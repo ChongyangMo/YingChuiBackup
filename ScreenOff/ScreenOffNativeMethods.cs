@@ -20,6 +20,9 @@ namespace AntoCopy
         public const uint RIM_TYPEMOUSE = 0;
         public const uint RIM_TYPEKEYBOARD = 1;
         public const ushort MOUSE_MOVE_ABSOLUTE = 0x0001;
+        public const ushort RI_MOUSE_WHEEL = 0x0400;
+        public const ushort RI_MOUSE_HWHEEL = 0x0800;
+        private const ushort RI_KEY_BREAK = 0x0001;
 
         private static readonly Guid SessionDisplayStatus = new("2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5");
         private static readonly uint RawInputHeaderSize = (uint)Marshal.SizeOf<RawInputHeader>();
@@ -49,13 +52,16 @@ namespace AntoCopy
             public RawInputHeader Header;
             // RAWMOUSE 是 RAWINPUT 联合体中鼠标和键盘两种结构里较大的一种。
             public ushort MouseFlags;
-            private ushort _padding;
+            // RAWMOUSE 的对齐空位与 RAWKEYBOARD.Flags 共用偏移。
+            private ushort _keyboardFlags;
             public ushort MouseButtonFlags;
             public ushort MouseButtonData;
             private uint _rawButtons;
             public int MouseX;
             public int MouseY;
             private uint _extraInformation;
+
+            public bool IsKeyRelease => (_keyboardFlags & RI_KEY_BREAK) != 0;
         }
 
         public static bool SetScreenOffRawInput(IntPtr window)

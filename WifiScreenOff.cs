@@ -47,10 +47,11 @@ namespace AntoCopy
 
         /// <summary>正在显示的息屏倒计时提示，及其弹出时的最后输入时刻（用来判断倒计时期间有没有人动过键鼠）。</summary>
         private static ScreenOffToast? _toast;
-        private static uint _inputTickAtToast;
+        private static uint? _inputTickAtToast;
 
         private static bool _manualHold;
-        private static uint _inputTickAtManualOff;
+        private static uint? _inputTickAtManualOff;
+        private static uint? _inputTickAtWifiOff;
         private static bool _keepingAwake;
 
         /// <summary>开关变化（托盘菜单和主窗口菜单据此同步勾选状态），在界面线程触发。</summary>
@@ -100,7 +101,7 @@ namespace AntoCopy
         {
             _enabled = AppSettings.ScreenOffOnWifiLost;
             _powerWindow = new ScreenOffPowerWindow();
-            _powerWindow.Woke += EndManualHold;
+            _powerWindow.Woke += HandleWake;
             _timer = new System.Windows.Forms.Timer { Interval = PollMilliseconds };
             _timer.Tick += (_, _) => Poll();
             _timer.Start();
@@ -129,14 +130,19 @@ namespace AntoCopy
             }
         }
 
-        private static void EndManualHold()
+        private static void HandleWake(string reason)
         {
-            if (!_manualHold)
-                return;
-
-            _manualHold = false;
-            UpdateKeepAwake();
-            AppLogger.Log("手动息屏已结束，撤销手动防睡眠。");
+            _inputTickAtWifiOff = null;
+            if (_manualHold)
+            {
+                _manualHold = false;
+                UpdateKeepAwake();
+                AppLogger.Log($"手动息屏已结束，撤销手动防睡眠。触发原因：{reason}。");
+            }
+            else
+            {
+                AppLogger.Log($"WiFi 自动息屏已结束。触发原因：{reason}。");
+            }
         }
 
         private static void Poll()
@@ -147,8 +153,10 @@ namespace AntoCopy
             _lastPollTick = now;
 
             _powerWindow?.CheckOffConfirmation(now);
-            if (_manualHold && _powerWindow?.IsFiltering != true && GetLastInputTick() != _inputTickAtManualOff)
-                EndManualHold();
+            uint? inputAtOff = _manualHold ? _inputTickAtManualOff : _inputTickAtWifiOff;
+            if (_powerWindow?.IsFiltering != true && inputAtOff is uint previousInput &&
+                GetLastInputTick() is uint latestInput && latestInput != previousInput)
+                HandleWake("Windows 检测到输入活动，具体类型未知");
 
             if (!_enabled)
                 return;
@@ -163,6 +171,7 @@ namespace AntoCopy
                 {
                     _wifiHold = false;
                     _wifiOffPending = false;
+                    _inputTickAtWifiOff = null;
                     DismissToast();
                     if (!_manualHold)
                         _powerWindow?.CancelWakeFilter();
@@ -209,7 +218,7 @@ namespace AntoCopy
             if (_toast != null)
                 return;
 
-            uint idleMilliseconds = unchecked((uint)Environment.TickCount - GetLastInputTick());
+            uint idleMilliseconds = unchecked((uint)Environment.TickCount - GetLastInputTick().GetValueOrDefault());
             if (idleMilliseconds < (uint)IdleSeconds * 1000)
                 return;
 
@@ -234,7 +243,9 @@ namespace AntoCopy
 
             _wifiOffPending = false;
             AppLogger.Log("息屏倒计时结束，关闭显示器。");
-            _powerWindow?.TurnOff();
+            uint? inputAtOff = GetLastInputTick();
+            if (_powerWindow?.TurnOff() == true)
+                _inputTickAtWifiOff = inputAtOff;
         }
 
         private static void HandleToastCancelled()
@@ -254,6 +265,7 @@ namespace AntoCopy
         {
             _wifiHold = false;
             _wifiOffPending = false;
+            _inputTickAtWifiOff = null;
             DismissToast();
             if (!_manualHold)
                 _powerWindow?.CancelWakeFilter();
@@ -275,10 +287,10 @@ namespace AntoCopy
                 : NativeMethods.ES_CONTINUOUS);
         }
 
-        private static uint GetLastInputTick()
+        private static uint? GetLastInputTick()
         {
             NativeMethods.LASTINPUTINFO info = new() { cbSize = (uint)Marshal.SizeOf<NativeMethods.LASTINPUTINFO>() };
-            return NativeMethods.GetLastInputInfo(ref info) ? info.dwTime : 0;
+            return NativeMethods.GetLastInputInfo(ref info) ? info.dwTime : null;
         }
 
         /// <summary>任一无线网卡处于已连接状态返回 true；WLAN 服务不可用返回 null（状态未知，不动作）。</summary>
