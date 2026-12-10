@@ -31,7 +31,7 @@ namespace AntoCopy
         private const double CountdownHeight = 212;
         private const double TargetHeight = 108;
         private const double WideMinWidth = 760;
-        private const double WideLogMinHeight = 120;
+        private const double LogMinHeight = 120;
         private const double NarrowMinWidth = 400;
         private const double NarrowSourceHeight = 270;
         private const double NarrowLogHeight = 220;
@@ -39,12 +39,12 @@ namespace AntoCopy
         /// <summary>与 MainWindow.xaml 中 ScrollBar 样式的宽/高一致。</summary>
         private const double ScrollBarSize = 10;
 
-        private const double WideContentMinHeight =
-            Pad * 2 + TileHeight + Gap + ResourceTileHeight + Gap + ScheduledHeight + Gap + CountdownHeight + Gap + WideLogMinHeight;
-
-        private const double NarrowContentHeight =
-            Pad * 2 + TileHeight * 2 + Gap + Gap + ResourceTileHeight * 2 + Gap + Gap + NarrowSourceHeight + Gap + TargetHeight + Gap +
-            ScheduledHeight + Gap + CountdownHeight + Gap + NarrowLogHeight;
+        private const double WideHeaderHeight = TileHeight + Gap + ResourceTileHeight + Gap;
+        private const double NarrowHeaderHeight = 2 * WideHeaderHeight;
+        private const double WideBodyHeight = ScheduledHeight + Gap + CountdownHeight;
+        private const double NarrowBodyHeight = NarrowSourceHeight + Gap + TargetHeight + Gap + WideBodyHeight;
+        private const double WideContentMinHeight = Pad * 2 + WideHeaderHeight + WideBodyHeight + Gap + LogMinHeight;
+        private const double NarrowContentHeight = Pad * 2 + NarrowHeaderHeight + NarrowBodyHeight + Gap + NarrowLogHeight;
 
         private readonly ObservableCollection<SourceItem> _sources = new();
         private readonly ObservableCollection<LogLine> _logLines = new();
@@ -61,6 +61,8 @@ namespace AntoCopy
         private long _lastLogSeq;
         private bool _scrollToEndQueued;
         private bool? _narrowLayout;
+        private double? _wideBodySplitHeight;
+        private double? _narrowBodySplitHeight;
 
         private sealed class DashboardSnapshot
         {
@@ -83,6 +85,7 @@ namespace AntoCopy
         public MainWindow()
         {
             InitializeComponent();
+            LogRow.MinHeight = LogMinHeight;
             ThemeManager.Attach(this, "CardBrush"); // 最上面是菜单栏和顶部栏（卡片色）
             Icon = AppIcon.GetImageSource();
             SubtitleText.Text = Subtitle;
@@ -146,7 +149,7 @@ namespace AntoCopy
         #region 自适应布局
 
         /// <summary>
-        /// 宽窗口：统计 4 列 + 左右两栏，日志占满剩余高度；窄窗口：统计 2×2 + 全部卡片单列。
+        /// 宽窗口：统计 4 列 + 左右两栏；窄窗口：统计 2×2 + 全部卡片单列。
         /// 内容区按窗口大小设定尺寸，比最小尺寸小时由 ScrollViewer 出滚动条。
         /// </summary>
         private void UpdateContentLayout()
@@ -172,10 +175,17 @@ namespace AntoCopy
 
             ContentRoot.Width = Math.Max(availableWidth, minWidth) - Pad * 2;
             ContentRoot.Height = (narrow ? minHeight : Math.Max(availableHeight, minHeight)) - Pad * 2;
+            double headerHeight = narrow ? NarrowHeaderHeight : WideHeaderHeight;
+            BodyRow.MaxHeight = ContentRoot.Height - headerHeight - Gap - LogMinHeight;
         }
 
         private void ApplyLayout(bool narrow)
         {
+            if (_narrowLayout == true)
+                _narrowBodySplitHeight = BodyRow.Height.Value;
+            else if (_narrowLayout == false)
+                _wideBodySplitHeight = BodyRow.Height.Value;
+
             _narrowLayout = narrow;
             SubtitleText.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
             TilesGrid.Columns = narrow ? 2 : 4;
@@ -183,6 +193,10 @@ namespace AntoCopy
 
             BodyGrid.ColumnDefinitions.Clear();
             BodyGrid.RowDefinitions.Clear();
+            double bodyHeight = narrow ? NarrowBodyHeight : WideBodyHeight;
+            BodyGrid.Height = bodyHeight;
+            double? splitHeight = narrow ? _narrowBodySplitHeight : _wideBodySplitHeight;
+            BodyRow.Height = new GridLength(splitHeight ?? bodyHeight);
             if (narrow)
             {
                 BodyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -190,10 +204,8 @@ namespace AntoCopy
                 BodyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 PlaceInBody(LeftColumn, row: 0, column: 0);
                 PlaceInBody(RightColumn, row: 2, column: 0);
-                BodyGrid.Height = double.NaN;
                 SourceRow.Height = new GridLength(NarrowSourceHeight);
                 CountdownRow.Height = new GridLength(CountdownHeight);
-                LogRow.Height = new GridLength(NarrowLogHeight);
             }
             else
             {
@@ -202,10 +214,8 @@ namespace AntoCopy
                 BodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44, GridUnitType.Star) });
                 PlaceInBody(LeftColumn, row: 0, column: 0);
                 PlaceInBody(RightColumn, row: 0, column: 2);
-                BodyGrid.Height = ScheduledHeight + Gap + CountdownHeight;
                 SourceRow.Height = new GridLength(1, GridUnitType.Star);
                 CountdownRow.Height = new GridLength(1, GridUnitType.Star);
-                LogRow.Height = new GridLength(1, GridUnitType.Star);
             }
         }
 

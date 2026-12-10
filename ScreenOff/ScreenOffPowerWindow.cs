@@ -16,7 +16,9 @@ namespace AntoCopy
 
         private readonly IntPtr _displayNotification;
         private readonly Timer _wakeTimer = new() { Interval = WakeCheckDelayMilliseconds };
+        private readonly ScreenOffDiagnostics _diagnostics;
         private bool _displayOff;
+        private int? _lastDisplayStatus;
         private long _offConfirmationDeadline;
         private int _offRetries;
         private long _lastOffRetry;
@@ -32,16 +34,18 @@ namespace AntoCopy
         {
             // 由自己的隐藏顶层窗口处理关屏命令，避免广播导致其他窗口重复关屏。
             CreateHandle(new CreateParams());
-            _displayNotification = NativeMethods.RegisterDisplayStatus(Handle);
+            _diagnostics = new ScreenOffDiagnostics(Handle);
+            _displayNotification = NativeMethods.RegisterScreenOffPowerSetting(Handle, ScreenOffPowerSetting.SessionDisplay);
             if (_displayNotification == IntPtr.Zero)
                 AppLogger.Log($"注册显示器状态通知失败，使用系统默认唤醒方式。错误码 {Marshal.GetLastWin32Error()}。");
 
             _wakeTimer.Tick += (_, _) => CheckWake();
         }
 
-        public bool TurnOff()
+        public bool TurnOff(string source)
         {
-            CancelWakeFilter();
+            CancelWakeFilter("收到新的息屏请求");
+            _diagnostics.Begin(source);
             _offRetries = 0;
             _lastOffRetry = 0;
             _lastMouseMotion = 0;
@@ -53,7 +57,12 @@ namespace AntoCopy
                     AppLogger.Log($"注册息屏输入检测失败，使用系统默认唤醒方式。错误码 {Marshal.GetLastWin32Error()}。");
             }
 
-            return RequestOff();
+            _diagnostics.Write(IsFiltering ? "原始键鼠监听已开启。" : "原始键鼠监听不可用，保留系统会话输入诊断。");
+            if (!RequestOff())
+                return false;
+
+            _diagnostics.CapturePowerRequests("投递关屏指令后");
+            return true;
         }
 
         public void CheckOffConfirmation(long now)
@@ -61,11 +70,24 @@ namespace AntoCopy
             if (IsFiltering && _offConfirmationDeadline != 0 && now >= _offConfirmationDeadline)
             {
                 AppLogger.Log("未收到显示器息屏通知，已恢复系统默认唤醒方式。");
-                CancelWakeFilter();
+                _diagnostics.Write("等待会话显示关闭超时，切换为系统会话输入检测。");
+                StopWakeFilter();
             }
         }
 
-        public void CancelWakeFilter()
+        public void RecordFallbackWake(string reason)
+        {
+            _diagnostics.CapturePowerRequests("系统会话输入检测结束息屏时");
+            _diagnostics.Finish(reason);
+        }
+
+        public void CancelWakeFilter(string reason)
+        {
+            StopWakeFilter();
+            _diagnostics.Finish(reason);
+        }
+
+        private void StopWakeFilter()
         {
             _wakeTimer.Stop();
             _offConfirmationDeadline = 0;
@@ -73,28 +95,37 @@ namespace AntoCopy
                 return;
 
             IsFiltering = false;
-            NativeMethods.SetScreenOffRawInput(IntPtr.Zero);
+            if (!NativeMethods.SetScreenOffRawInput(IntPtr.Zero))
+                AppLogger.Log($"解除息屏输入检测失败，错误码 {Marshal.GetLastWin32Error()}。");
         }
 
         public void Dispose()
         {
-            CancelWakeFilter();
+            CancelWakeFilter("程序退出，结束息屏诊断");
             _wakeTimer.Dispose();
             if (_displayNotification != IntPtr.Zero)
                 NativeMethods.UnregisterPowerSettingNotification(_displayNotification);
+            _diagnostics.Dispose();
             DestroyHandle();
         }
 
         protected override void WndProc(ref Message message)
         {
+            // CreateHandle 期间也会收到窗口消息，此时诊断对象尚未建立。
+            _diagnostics?.ObserveWindowMessage(message);
             if (message.Msg == NativeMethods.WM_INPUT && IsFiltering)
                 HandleInput(message.LParam);
             else if (message.Msg == NativeMethods.WM_POWERBROADCAST)
             {
-                if (message.WParam == NativeMethods.PBT_POWERSETTINGCHANGE)
-                    HandleDisplayStatus(NativeMethods.ReadDisplayStatus(message.LParam));
+                if (message.WParam == NativeMethods.PBT_POWERSETTINGCHANGE &&
+                    NativeMethods.TryReadScreenOffPowerSetting(message.LParam, out var setting, out int value))
+                {
+                    _diagnostics?.RecordPowerSetting(setting, value);
+                    if (setting == ScreenOffPowerSetting.SessionDisplay)
+                        HandleDisplayStatus(value);
+                }
                 else if (message.WParam == NativeMethods.PBT_APMSUSPEND)
-                    CancelWakeFilter();
+                    StopWakeFilter();
             }
 
             base.WndProc(ref message);
@@ -102,35 +133,46 @@ namespace AntoCopy
 
         private void HandleInput(IntPtr handle)
         {
-            if (!NativeMethods.TryReadScreenOffInput(handle, out var input))
+            if (!NativeMethods.TryReadScreenOffInput(handle, out var input, out int error))
+            {
+                _diagnostics.RecordRawInputError(error);
                 return;
+            }
 
+            IntPtr device = input.Header.Device;
             if (input.Header.Type == NativeMethods.RIM_TYPEKEYBOARD)
             {
-                CompleteWake(input.IsKeyRelease ? "键盘按键松开" : "键盘按键按下");
+                CompleteWakeFromInput(input.IsKeyRelease ? "键盘按键松开" : "键盘按键按下", device);
                 return;
             }
 
             if (input.Header.Type != NativeMethods.RIM_TYPEMOUSE)
+            {
+                _diagnostics.RecordRawInput("其他原始输入", device);
                 return;
+            }
 
             if (input.MouseButtonFlags != 0)
             {
-                CompleteWake((input.MouseButtonFlags & (NativeMethods.RI_MOUSE_WHEEL | NativeMethods.RI_MOUSE_HWHEEL)) != 0
+                CompleteWakeFromInput((input.MouseButtonFlags & (NativeMethods.RI_MOUSE_WHEEL | NativeMethods.RI_MOUSE_HWHEEL)) != 0
                     ? "鼠标滚轮滚动"
-                    : "鼠标按键操作");
+                    : "鼠标按键操作", device);
                 return;
             }
 
             if ((input.MouseFlags & NativeMethods.MOUSE_MOVE_ABSOLUTE) != 0)
             {
-                CompleteWake("鼠标移动（绝对坐标）");
+                CompleteWakeFromInput("鼠标移动（绝对坐标）", device);
                 return;
             }
 
             if (input.MouseX == 0 && input.MouseY == 0)
+            {
+                _diagnostics.RecordRawInput("鼠标无位移事件", device);
                 return;
+            }
 
+            _diagnostics.RecordRawInput("鼠标相对移动", device);
             long now = Environment.TickCount64;
             if (_motionWindowStart == 0 || now - _motionWindowStart > MouseMotionWindowMilliseconds)
             {
@@ -147,8 +189,15 @@ namespace AntoCopy
                 CompleteWake("鼠标移动达到唤醒阈值");
         }
 
-        private void HandleDisplayStatus(int? status)
+        private void CompleteWakeFromInput(string reason, IntPtr device)
         {
+            _diagnostics.RecordRawInput(reason, device);
+            CompleteWake(reason);
+        }
+
+        private void HandleDisplayStatus(int status)
+        {
+            _lastDisplayStatus = status;
             if (status == 0)
             {
                 _displayOff = true;
@@ -174,7 +223,8 @@ namespace AntoCopy
             // 唤醒来源不明或短时间内已尝试两次时保留亮屏，避免持续亮灭。
             if (_lastMouseMotion == 0 || now - _lastMouseMotion > WakeInputMatchMilliseconds)
             {
-                CompleteWake("Windows 报告屏幕恢复显示，未捕获对应的键鼠输入");
+                _diagnostics.CapturePowerRequests("显示状态变化且未匹配到原始键鼠输入时");
+                CompleteWake(_diagnostics.DescribeUnmatchedDisplayChange(_lastDisplayStatus, WakeInputMatchMilliseconds));
                 return;
             }
 
@@ -199,11 +249,12 @@ namespace AntoCopy
             {
                 if (IsFiltering && !_displayOff)
                     _offConfirmationDeadline = Environment.TickCount64 + OffConfirmationMilliseconds;
+                _diagnostics.Write(_offRetries == 0 ? "已投递关屏指令。" : $"已投递第 {_offRetries} 次重新关屏指令。");
                 return true;
             }
 
             AppLogger.Log($"发送息屏请求失败。错误码 {Marshal.GetLastWin32Error()}。");
-            CancelWakeFilter();
+            CancelWakeFilter("投递关屏指令失败");
             return false;
         }
 
@@ -211,9 +262,14 @@ namespace AntoCopy
         {
             // 有效输入恰好赶在关屏命令处理前，补一条亮屏命令以免吞掉本次唤醒。
             if (_offConfirmationDeadline != 0)
-                PostDisplayPower(NativeMethods.MONITOR_ON);
+            {
+                if (PostDisplayPower(NativeMethods.MONITOR_ON))
+                    _diagnostics.Write("程序已补发亮屏指令，先前的关屏尚未确认。");
+                else
+                    _diagnostics.Write($"程序补发亮屏指令失败，错误码 {Marshal.GetLastWin32Error()}。");
+            }
 
-            CancelWakeFilter();
+            CancelWakeFilter(reason);
             Woke?.Invoke(reason);
         }
 

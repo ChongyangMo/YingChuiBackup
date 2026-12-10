@@ -16,6 +16,7 @@ namespace AntoCopy
 
         private const uint RIDEV_REMOVE = 0x0001;
         private const uint RIDEV_INPUTSINK = 0x0100;
+        private const uint RIDEV_DEVNOTIFY = 0x2000;
         private const uint RID_INPUT = 0x10000003;
         public const uint RIM_TYPEMOUSE = 0;
         public const uint RIM_TYPEKEYBOARD = 1;
@@ -24,7 +25,6 @@ namespace AntoCopy
         public const ushort RI_MOUSE_HWHEEL = 0x0800;
         private const ushort RI_KEY_BREAK = 0x0001;
 
-        private static readonly Guid SessionDisplayStatus = new("2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5");
         private static readonly uint RawInputHeaderSize = (uint)Marshal.SizeOf<RawInputHeader>();
         private static readonly uint RawInputSize = (uint)Marshal.SizeOf<RawInput>();
 
@@ -66,35 +66,29 @@ namespace AntoCopy
 
         public static bool SetScreenOffRawInput(IntPtr window)
         {
-            uint flags = window == IntPtr.Zero ? RIDEV_REMOVE : RIDEV_INPUTSINK;
+            uint flags = window == IntPtr.Zero ? RIDEV_REMOVE : RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
             RawInputDevice[] devices = [new(0x02, flags, window), new(0x06, flags, window)];
             return RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RawInputDevice>());
         }
 
-        public static bool TryReadScreenOffInput(IntPtr handle, out RawInput input)
+        public static bool TryReadScreenOffInput(IntPtr handle, out RawInput input, out int error)
         {
             uint size = RawInputSize;
             uint bytes = GetRawInputData(handle, RID_INPUT, out input, ref size, RawInputHeaderSize);
+            error = bytes == uint.MaxValue ? Marshal.GetLastWin32Error() : 0;
             return bytes != uint.MaxValue && bytes > RawInputHeaderSize;
         }
 
-        public static IntPtr RegisterDisplayStatus(IntPtr window) =>
-            RegisterPowerSettingNotification(window, in SessionDisplayStatus, 0);
-
-        public static int? ReadDisplayStatus(IntPtr data)
+        public static uint? GetLastInputTick()
         {
-            // POWERBROADCAST_SETTING：GUID（16 字节）、数据长度（4 字节）、显示状态（4 字节）。
-            if (data == IntPtr.Zero || Marshal.PtrToStructure<Guid>(data) != SessionDisplayStatus ||
-                Marshal.ReadInt32(data, 16) != sizeof(int))
-                return null;
-
-            return Marshal.ReadInt32(data, 20);
+            LASTINPUTINFO info = new() { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+            return GetLastInputInfo(ref info) ? info.dwTime : null;
         }
 
         [DllImport("user32.dll", SetLastError = true, ExactSpelling = true)]
         private static extern bool RegisterRawInputDevices(RawInputDevice[] devices, uint count, uint size);
 
-        [DllImport("user32.dll", ExactSpelling = true)]
+        [DllImport("user32.dll", SetLastError = true, ExactSpelling = true)]
         private static extern uint GetRawInputData(IntPtr input, uint command, out RawInput data, ref uint size, uint headerSize);
 
         [DllImport("user32.dll", SetLastError = true, ExactSpelling = true)]

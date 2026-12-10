@@ -120,10 +120,10 @@ namespace AntoCopy
             AppLogger.Log("手动息屏：关闭显示器（有人操作键鼠前系统不会自动睡眠）。");
             await Task.Delay(ManualOffDelayMilliseconds);
 
-            _inputTickAtManualOff = GetLastInputTick();
+            _inputTickAtManualOff = NativeMethods.GetLastInputTick();
             _manualHold = true;
             UpdateKeepAwake();
-            if (_powerWindow?.TurnOff() != true)
+            if (_powerWindow?.TurnOff("手动息屏") != true)
             {
                 _manualHold = false;
                 UpdateKeepAwake();
@@ -155,8 +155,12 @@ namespace AntoCopy
             _powerWindow?.CheckOffConfirmation(now);
             uint? inputAtOff = _manualHold ? _inputTickAtManualOff : _inputTickAtWifiOff;
             if (_powerWindow?.IsFiltering != true && inputAtOff is uint previousInput &&
-                GetLastInputTick() is uint latestInput && latestInput != previousInput)
-                HandleWake("Windows 检测到输入活动，具体类型未知");
+                NativeMethods.GetLastInputTick() is uint latestInput && latestInput != previousInput)
+            {
+                const string reason = "Windows 检测到会话输入活动，具体类型未知";
+                _powerWindow?.RecordFallbackWake(reason);
+                HandleWake(reason);
+            }
 
             if (!_enabled)
                 return;
@@ -174,7 +178,7 @@ namespace AntoCopy
                     _inputTickAtWifiOff = null;
                     DismissToast();
                     if (!_manualHold)
-                        _powerWindow?.CancelWakeFilter();
+                        _powerWindow?.CancelWakeFilter("WiFi 已恢复，结束自动息屏诊断");
                     UpdateKeepAwake();
                     AppLogger.Log("WiFi 已恢复连接，撤销防睡眠。");
                 }
@@ -218,12 +222,12 @@ namespace AntoCopy
             if (_toast != null)
                 return;
 
-            uint idleMilliseconds = unchecked((uint)Environment.TickCount - GetLastInputTick().GetValueOrDefault());
+            uint idleMilliseconds = unchecked((uint)Environment.TickCount - NativeMethods.GetLastInputTick().GetValueOrDefault());
             if (idleMilliseconds < (uint)IdleSeconds * 1000)
                 return;
 
             AppLogger.Log($"WiFi 仍断开且键鼠已空闲 {idleMilliseconds / 1000} 秒，{ToastSeconds} 秒后关闭显示器（点击右下角提示可取消）。");
-            _inputTickAtToast = GetLastInputTick();
+            _inputTickAtToast = NativeMethods.GetLastInputTick();
             _toast = new ScreenOffToast(ToastSeconds);
             _toast.Finished += HandleToastFinished;
             _toast.Cancelled += HandleToastCancelled;
@@ -235,7 +239,7 @@ namespace AntoCopy
             _toast = null;
 
             // 倒计时期间动过键鼠（例如正要去点提示、或在别处打字）说明有人在用电脑：这次不关，重新等空闲。
-            if (GetLastInputTick() != _inputTickAtToast)
+            if (NativeMethods.GetLastInputTick() != _inputTickAtToast)
             {
                 AppLogger.Log("息屏倒计时期间检测到键鼠操作，暂不息屏，继续等待键鼠空闲。");
                 return;
@@ -243,8 +247,8 @@ namespace AntoCopy
 
             _wifiOffPending = false;
             AppLogger.Log("息屏倒计时结束，关闭显示器。");
-            uint? inputAtOff = GetLastInputTick();
-            if (_powerWindow?.TurnOff() == true)
+            uint? inputAtOff = NativeMethods.GetLastInputTick();
+            if (_powerWindow?.TurnOff("WiFi 自动息屏") == true)
                 _inputTickAtWifiOff = inputAtOff;
         }
 
@@ -268,7 +272,7 @@ namespace AntoCopy
             _inputTickAtWifiOff = null;
             DismissToast();
             if (!_manualHold)
-                _powerWindow?.CancelWakeFilter();
+                _powerWindow?.CancelWakeFilter("WiFi 自动息屏设置已变更，结束自动息屏诊断");
             UpdateKeepAwake();
             _wasConnected = false;
             _disconnectedPolls = 0;
@@ -285,12 +289,6 @@ namespace AntoCopy
             NativeMethods.SetThreadExecutionState(keep
                 ? NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED
                 : NativeMethods.ES_CONTINUOUS);
-        }
-
-        private static uint? GetLastInputTick()
-        {
-            NativeMethods.LASTINPUTINFO info = new() { cbSize = (uint)Marshal.SizeOf<NativeMethods.LASTINPUTINFO>() };
-            return NativeMethods.GetLastInputInfo(ref info) ? info.dwTime : null;
         }
 
         /// <summary>任一无线网卡处于已连接状态返回 true；WLAN 服务不可用返回 null（状态未知，不动作）。</summary>
