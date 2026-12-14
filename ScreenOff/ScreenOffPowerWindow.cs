@@ -19,11 +19,13 @@ namespace AntoCopy
         private readonly ScreenOffDiagnostics _diagnostics;
         private bool _displayOff;
         private int? _lastDisplayStatus;
+        private long _displayRestoredAt;
         private long _offConfirmationDeadline;
         private int _offRetries;
         private long _lastOffRetry;
         private long _motionWindowStart;
         private long _lastMouseMotion;
+        private long _lastMouseWithoutMotion;
         private long _mouseX;
         private long _mouseY;
 
@@ -49,6 +51,7 @@ namespace AntoCopy
             _offRetries = 0;
             _lastOffRetry = 0;
             _lastMouseMotion = 0;
+            _lastMouseWithoutMotion = 0;
             _motionWindowStart = 0;
             if (_displayNotification != IntPtr.Zero)
             {
@@ -120,9 +123,10 @@ namespace AntoCopy
                 if (message.WParam == NativeMethods.PBT_POWERSETTINGCHANGE &&
                     NativeMethods.TryReadScreenOffPowerSetting(message.LParam, out var setting, out int value))
                 {
+                    long receivedAt = Environment.TickCount64;
                     _diagnostics?.RecordPowerSetting(setting, value);
                     if (setting == ScreenOffPowerSetting.SessionDisplay)
-                        HandleDisplayStatus(value);
+                        HandleDisplayStatus(value, receivedAt);
                 }
                 else if (message.WParam == NativeMethods.PBT_APMSUSPEND)
                     StopWakeFilter();
@@ -168,6 +172,7 @@ namespace AntoCopy
 
             if (input.MouseX == 0 && input.MouseY == 0)
             {
+                _lastMouseWithoutMotion = Environment.TickCount64;
                 _diagnostics.RecordRawInput("鼠标无位移事件", device);
                 return;
             }
@@ -195,11 +200,13 @@ namespace AntoCopy
             CompleteWake(reason);
         }
 
-        private void HandleDisplayStatus(int status)
+        private void HandleDisplayStatus(int status, long receivedAt)
         {
             _lastDisplayStatus = status;
             if (status == 0)
             {
+                if (!_displayOff)
+                    _lastMouseWithoutMotion = 0;
                 _displayOff = true;
                 _offConfirmationDeadline = 0;
                 _wakeTimer.Stop();
@@ -208,7 +215,10 @@ namespace AntoCopy
             {
                 // Windows 可能先点亮显示器，稍等输入到齐后再确定是否重新息屏。
                 if (_displayOff && IsFiltering)
+                {
+                    _displayRestoredAt = receivedAt;
                     _wakeTimer.Start();
+                }
                 _displayOff = false;
             }
         }
@@ -220,9 +230,16 @@ namespace AntoCopy
             if (now - _lastOffRetry >= OffRetryResetMilliseconds)
                 _offRetries = 0;
 
-            // 唤醒来源不明或短时间内已尝试两次时保留亮屏，避免持续亮灭。
             if (_lastMouseMotion == 0 || now - _lastMouseMotion > WakeInputMatchMilliseconds)
             {
+                // 按亮屏通知的时间匹配，避免等待输入的时间把已经收到的事件排除掉。
+                if (_lastMouseWithoutMotion != 0 &&
+                    Math.Abs(_lastMouseWithoutMotion - _displayRestoredAt) <= WakeInputMatchMilliseconds)
+                {
+                    ReapplyScreenOff("鼠标无位移事件");
+                    return;
+                }
+
                 _diagnostics.CapturePowerRequests("显示状态变化且未匹配到原始键鼠输入时");
                 CompleteWake(_diagnostics.DescribeUnmatchedDisplayChange(_lastDisplayStatus, WakeInputMatchMilliseconds));
                 return;
@@ -236,20 +253,26 @@ namespace AntoCopy
 
             _offRetries++;
             _lastOffRetry = now;
-            _lastMouseMotion = 0;
-            if (RequestOff())
-                AppLogger.Log("检测到鼠标轻微移动，显示器重新息屏。");
-            else
-                Woke?.Invoke("鼠标轻微移动后重新息屏失败");
+            ReapplyScreenOff("鼠标轻微移动");
         }
 
-        private bool RequestOff()
+        private void ReapplyScreenOff(string reason)
+        {
+            _lastMouseMotion = 0;
+            _lastMouseWithoutMotion = 0;
+            if (RequestOff(reason))
+                AppLogger.Log($"检测到{reason}，已请求重新息屏。");
+            else
+                Woke?.Invoke($"{reason}后重新息屏失败");
+        }
+
+        private bool RequestOff(string? retryReason = null)
         {
             if (PostDisplayPower(NativeMethods.MONITOR_OFF))
             {
                 if (IsFiltering && !_displayOff)
                     _offConfirmationDeadline = Environment.TickCount64 + OffConfirmationMilliseconds;
-                _diagnostics.Write(_offRetries == 0 ? "已投递关屏指令。" : $"已投递第 {_offRetries} 次重新关屏指令。");
+                _diagnostics.Write(retryReason == null ? "已投递关屏指令。" : $"已投递重新关屏指令，触发原因：{retryReason}。");
                 return true;
             }
 
